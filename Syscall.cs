@@ -47,13 +47,25 @@ namespace OsbKT
         [System.Runtime.InteropServices.DllImport("osbnative")]
         private static extern ulong osb_syscall(ulong rax, ulong arg1, ulong arg2, ulong arg3, ulong arg4);
 
+        // Test-only seam (host unit tests, OsbKT.Unit): when non-null, Invoke
+        // routes through this delegate instead of the freestanding osbnative
+        // gate, so tests can assert the exact (RAX, RDI, RSI, RDX, RCX) register
+        // mapping without a ring-3 runtime. Null in production, so the native
+        // path is unchanged. Parameters: rax=(AH<<8)|AL, then arg1..arg4.
+        // An explicit delegate type is used because the freestanding MiniCoreLib
+        // only provides System.Func up to four arguments.
+        public delegate ulong TestInvokeDelegate(ulong rax, ulong arg1, ulong arg2, ulong arg3, ulong arg4);
+        public static TestInvokeDelegate TestInvokeHook;
+
         private static ulong Invoke(int ah, ulong al = 0,
                                     ulong arg1 = 0, // RDI
                                     ulong arg2 = 0, // RSI
                                     ulong arg3 = 0, // RDX
                                     ulong arg4 = 0) // RCX
         {
-            return osb_syscall(((ulong)ah << 8) | al, arg1, arg2, arg3, arg4);
+            ulong rax = ((ulong)ah << 8) | al;
+            if (TestInvokeHook != null) return TestInvokeHook(rax, arg1, arg2, arg3, arg4);
+            return osb_syscall(rax, arg1, arg2, arg3, arg4);
         }
 
         // Raw syscall invoke: test-only (TPtr). Moved to Syscall.Raw.cs so the
@@ -570,6 +582,8 @@ namespace OsbKT
         // ----- ABI version check (AH=82h) -----
         // The ABI version this osbkt is written against (docs/ABI.md). Call
         // GetABI() once at startup and refuse to run on a mismatch.
+        // v11 (Card 3.1, phase 3C): IPC ACL Grant/Revoke (8Bh) — GrantTopicPermission,
+        // RevokeTopicPermission; Publish/Subscribe permission bits.
         // v10 (Card 3.1, phase 3): non-blocking topic IPC (83h-8Ah) — CreateTopic,
         // DestroyTopic, Subscribe, Unsubscribe, Publish, Receive, Ack, Fail.
         // v9 (Card 3): 64-bit process identity. GETPID (30h) returns a u64 PID;
@@ -580,7 +594,7 @@ namespace OsbKT
         // 72h DATETIME); WAIT interruptible (-7 EINTR); KILL/SETFG uid-gated.
         // v5 (phase 3, slice 3): environment (63h/64h); v4 (phase 1c): session
         // identity (65h-69h); v3 made 6Ah/20h byte strings (B1).
-        public const ushort AbiVersion = 10;
+        public const ushort AbiVersion = 11;
 
         public static ushort GetABI()
         {

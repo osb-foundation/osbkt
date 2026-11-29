@@ -1,10 +1,43 @@
-# OSB Ring-3 ABI (v10)
+# OSB Ring-3 ABI (v11)
 
-Version: **10** (GETABI, AH=82h). This document records the syscall ABI
+Version: **11** (GETABI, AH=82h). This document records the syscall ABI
 **exactly as implemented today** (osb.kernel `Cpu/Syscalls.cs` +
 `Cpu/SyscallGfx.cs` + `Cpu/Syscalls.Identity.cs` + `Cpu/Syscalls.File.cs` partials), so userspace programs
 (osb.shell, XWIN) can be written against a written contract. Planned additions
 live in `osb.shell/docs/MIGRATION.md` §3 and will bump this version.
+
+### v10 -> v11 (Card 3.1, phase 3C): IPC ACL Grant/Revoke (8Bh)
+
+Version 11 is **additive**: every v10 operation keeps its number and behavior.
+It adds one IPC syscall, **8Bh IPC_ACL**, which exposes the Kernel-internal topic
+ACL (implemented in phase 3B) to ring 3. The kernel reports `GETABI = 11`; osbkt
+is written against 11 and a program should require **≥ 11** to use ACL Grant/Revoke.
+
+- **Register contract**: `AH=8Bh`, `AL` = operation (`0` Grant, `1` Revoke),
+  `RDI` = topic handle (u64), `RSI` = target PID (u64), `RDX` = permission mask
+  (u32), `RAX` = Kernel status (`0` ok, negative `IpcStatus` error). Any other
+  `AL` returns `-5` EINVAL.
+- **Permission bits**: bit 0 = Publish, bit 1 = Subscribe. No other bit exists in
+  v1; any other bit in the mask returns `-5` EINVAL. The mask is a `u32`; bits
+  above bit 1 are rejected, never truncated.
+- **Grant**: only the topic owner or the Kernel may grant. The target must be an
+  active **Ready** process — PID 0 returns `-5` EINVAL, a Zombie/Free/unknown PID
+  returns `-4` ENOENT. Granting to the owner is an idempotent `0`. A zero mask is
+  an idempotent `0` that creates no entry and consumes no capacity. A repeat grant
+  ORs bits into the existing one-entry-per-PID. A full ACL (8 explicit grantees)
+  returns `-6` ENOMEM.
+- **Revoke**: only the owner or the Kernel may revoke. Revoking an absent grant is
+  an idempotent `0`. Clearing Subscribe removes the target's subscription and
+  cancels its Queued/InFlight/RetryPending deliveries (a canceled delivery cannot
+  later be ACKed/failed — `-4` ENOENT). Clearing the final permission frees the
+  entry.
+- **No Query/list, Manage, delegation, discovery, or user/group authorization**
+  exists in v11. The caller PID is always Kernel-derived, never taken from the
+  frame. The syscall layer only decodes and delegates; ACL policy lives in the
+  Kernel broker, not in the wrapper.
+
+A program that checks `GETABI` should require **≥ 11** to use ACL Grant/Revoke,
+and **≥ 10** for the rest of IPC.
 
 ### v8 -> v9 (Card 3): 64-bit process identity
 
@@ -49,9 +82,10 @@ against 10 and a program should require **≥ 10** to use IPC.
 - **Authorization (v10, as implemented)**: Ring 3 cannot create or publish to
   **system** topics (Kernel-only, `EACCES`); a **dynamic** topic is owned by its
   creator and only the owner (or Kernel) may publish/destroy it; `SUBSCRIBE` is
-  idempotent per (pid, topic) and is currently **open** (no ACL). A full ACL matrix
-  is **not part of v10**; the ratified v1 ACL is a **future ABI v11** proposal
-  (AH `0x8B`, reserved, unapproved, unimplemented).
+  idempotent per (pid, topic) and is **open** (no ACL). The ACL matrix is **not
+  part of v10**; it is introduced in **ABI v11** (8Bh IPC_ACL Grant/Revoke) — see
+  the v10→v11 section above. (The internal default-deny ACL broker landed in
+  kernel phase 3B; v11 is its public syscall surface.)
 - **Topic name**: a byte string, length `1..31`, no NUL, case-sensitive.
 - **Limits** (internal, not ABI-guaranteed): MaxTopics 64, MaxSubscriptions 256,
   QueueDepth 8, MaxPayload 64 KiB, MaxIpcMemory 1 MiB, MaxAttempts 3.
@@ -288,7 +322,7 @@ ext4 image at build time (kernel `build.sh`).
 | 6Ch | KILL | RDI = pid (u64) | 0 ok / -3 denied / -4 not found | Terminates a task. Console (pid 1) cannot be killed; only same-uid or root callers may kill. Unknown/out-of-range pid → -4. |
 | 6Dh | SETFG | RDI = pid (u64) | 0 ok / -3 denied / -4 not found | Marks a task as the foreground job. Only same-uid or root callers. |
 | 81h | WAIT | RSI = pid (u64) | child exit status, -1 unknown / already gone, **-7 EINTR** on Ctrl+C | blocks the caller; a Ctrl+C aborts the wait but leaves the child running |
-| 82h | GETABI | — | ABI version (= 10) | osbkt `Syscall.GetABI()`; check at startup |
+| 82h | GETABI | — | ABI version (= 11) | osbkt `Syscall.GetABI()`; check at startup |
 | 6Eh | GETCHAR | — | byte 0..255, -1 empty, -2 Ctrl+C | **Cooked** input: merges serial + PS/2 into one byte stream. Non-blocking: `-1` when no byte is ready. `-2` is a Ctrl+C marker delivered **in arrival order** (P0.2: the ring holds byte/`-2` entries, so a line typed after Ctrl+C is a new line, not merged with the aborted one). PS/2 extended keys synthesize the same ANSI sequences the serial path delivers (Up `ESC[A`, Down `ESC[B`, Right `ESC[C`, Left `ESC[D`, Home `ESC[H`, End `ESC[F`, Delete `ESC[3~`). The cooked ring is **flushed when a new foreground program is spawned** (S2), so stale input does not leak into the next program. |
 | 65h | LOGIN | RDI=name, RSI=nameLen, RDX=pass, RCX=passLen (byte strings) | 0 ok, -1 EFAULT, -3 EACCES | Kernel-owned session (1c). Verifies against PASSWD; unknown user and wrong password are the same **-3**. Only the **session leader** may LOGIN. An empty name or a name ≥ NameCap is rejected **-3** (never truncated). A LOGIN while a session is active first tears that session down (LOGOUT), then authenticates. On success sets session uid/gid/user and cwd to the user's home. Password is never returned by any syscall. |
 | 66h | LOGOUT | — | 0 ok, -3 EACCES | Only the **session leader**. Kills every task in the session except the leader and kernel tasks (session 0), clears the session user. The shell then prints a fresh `login:`. |
@@ -331,7 +365,7 @@ rejected. Bad **content** (pathLen 0 or >260, argsLen >128, handle ≠ -1) →
 console runs as root and there is no session/credential layer yet). 1c wires
 the real session uid in that one helper.
 
-## IPC (83h–8Ah, v10)
+## IPC (83h–8Bh, v11)
 
 Non-blocking topic IPC. All handles are u64 `(generation<<32)|index`. A negative
 `RAX` is an `IpcStatus` error (see v9→v10 above); a non-negative `RAX` is the
@@ -342,18 +376,19 @@ UserLimit`). The caller PID is Kernel-derived, never taken from the frame.
 |---|---|---|---|---|
 | 83h | IPC_CREATE | RDI=name, RSI=len (1..31), AL=flags (bit0 system) | topic handle (u64), or negative error | Ring 3 cannot create system topics (`-3`). Owner = caller. |
 | 84h | IPC_DESTROY | RDI=topic handle | 0 ok, negative error | Destroys the topic and cancels its deliveries. Owner or Kernel only. |
-| 85h | IPC_SUBSCRIBE | RDI=topic handle | 0 ok, negative error | Idempotent per (pid, topic). |
+| 85h | IPC_SUBSCRIBE | RDI=topic handle | 0 ok, negative error | Idempotent per (pid, topic). Default-deny: owner/Kernel or a Subscribe grantee. |
 | 86h | IPC_UNSUBSCRIBE | RDI=topic handle | 0 ok, `-4` if not subscribed | Cancels the caller's deliveries on the topic. |
-| 87h | IPC_PUBLISH | RDI=topic, RSI=payload, RDX=len (0..65536) | MessageId (u64), or negative error | Atomic fan-out; `-9` QueueFull means **no** partial delivery. Owner or Kernel only. |
+| 87h | IPC_PUBLISH | RDI=topic, RSI=payload, RDX=len (0..65536) | MessageId (u64), or negative error | Atomic fan-out; `-9` QueueFull means **no** partial delivery. Requires owner/Kernel or a Publish grantee (default-deny). |
 | 88h | IPC_RECEIVE | RDI=topic, RSI=dest, RDX=cap, RCX=out 24-byte view | 0 ok, `-10` EAGAIN empty, negative error | Non-blocking. Does **not** ACK. View = `{ MessageId u64, Delivery u64, Size int32 }` (little-endian). |
 | 89h | IPC_ACK | RDI=delivery handle | 0 ok, negative error | Explicit; frees the delivery's capacity. |
 | 8Ah | IPC_FAIL | RDI=delivery handle, AL=transient (0/1) | 0 ok, negative error | transient retries the **same** Delivery ID (≤ MaxAttempts); else terminal. |
+| 8Bh | IPC_ACL | RDI=topic, RSI=target PID, RDX=mask (u32), AL=subop | 0 ok, negative error | AL=0 Grant, AL=1 Revoke (other → `-5`). Owner/Kernel only. Target must be Ready (`-4` otherwise); pid 0 → `-5`; unsupported mask bits → `-5`; full ACL → `-6`; clearing Subscribe cancels deliveries. See v10→v11 above. |
 
-**No ACL Grant/Revoke syscall exists in v10.** A future **ABI v11** `IPC_ACL`
-(AH `0x8B`, reserved but **not allocated**) is proposed (Phase 3A.6/3A.7): AL=0
-Grant, AL=1 Revoke, RDI=topic handle, RSI=target PID, RDX=permission mask,
-RAX=status. It is **not implemented**; `AbiVersion` remains 10. See the v9→v10
-note above.
+**v11 adds 8Bh IPC_ACL** (Grant/Revoke) — the public surface of the phase-3B
+internal ACL. The syscall only decodes and delegates; all policy (owner/Kernel
+authority, Ready-target liveness, PID 0 / owner no-op, idempotent OR, capacity,
+Subscribe-teardown) lives in the Kernel broker. **No Query/list, Manage,
+delegation, topic discovery, or user/group authorization exists in v11.**
 
 ## Graphics + input (40h–59h, XWIN services; kernel `SyscallGfx.cs`)
 

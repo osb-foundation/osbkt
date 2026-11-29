@@ -1,4 +1,4 @@
-// OSBKT IPC wrappers (ABI v10, AH=83h..8Ah). Thin, idiomatic C# over the
+// OSBKT IPC wrappers (ABI v11, AH=83h..8Bh). Thin, idiomatic C# over the
 // kernel's non-blocking topic IPC. Every method returns a signed long:
 //   >= 0  success (handle for CreateTopic, MessageId for Publish, 0 otherwise)
 //   <  0  a negative IpcStatus error code (see docs/ABI.md §IPC)
@@ -18,7 +18,7 @@ namespace OsbKT
 
     public static unsafe partial class Syscall
     {
-        // ----- IPC syscall numbers (83h-8Ah) -----
+        // ----- IPC syscall numbers (83h-8Bh) -----
         private const int IpcCreateNum      = 0x83;
         private const int IpcDestroyNum     = 0x84;
         private const int IpcSubscribeNum   = 0x85;
@@ -27,6 +27,12 @@ namespace OsbKT
         private const int IpcReceiveNum     = 0x88;
         private const int IpcAckNum         = 0x89;
         private const int IpcFailNum        = 0x8A;
+        private const int IpcAclNum         = 0x8B; // AL=0 Grant, AL=1 Revoke
+
+        // ACL permission bits (ABI v11). Only these two exist in v1; any other
+        // bit in the mask is rejected by the kernel with EINVAL.
+        public const uint AclPublish   = 0x1; // bit 0
+        public const uint AclSubscribe = 0x2; // bit 1
 
         // Create a topic. `system` topics are Kernel-only and fail with EACCES
         // from ring 3. Returns the topic handle (u64) or a negative error.
@@ -99,6 +105,27 @@ namespace OsbKT
         public static long Fail(ulong delivery, bool transient)
         {
             return (long)Invoke(IpcFailNum, (ulong)(transient ? 1 : 0), delivery);
+        }
+
+        // Grant an explicit ACL permission to `targetPid` on `topic` (ABI v11,
+        // AH=8Bh AL=0). RDI=topic, RSI=targetPid, RDX=mask. Only the topic owner
+        // or the Kernel may grant; the target must be an active Ready process.
+        // Returns 0 on success, or a negative IpcStatus: -3 EACCES (not owner),
+        // -4 ENOENT (target not Ready/unknown), -5 EINVAL (bad mask / pid 0),
+        // -6 ENOMEM (ACL full). A repeat grant ORs bits into the existing entry.
+        public static long GrantTopicPermission(ulong topic, ulong targetPid, uint permissionMask)
+        {
+            return (long)Invoke(IpcAclNum, al: 0, arg1: topic, arg2: targetPid, arg3: permissionMask);
+        }
+
+        // Revoke an explicit ACL permission from `targetPid` on `topic` (ABI v11,
+        // AH=8Bh AL=1). RDI=topic, RSI=targetPid, RDX=mask. Only the topic owner
+        // or the Kernel may revoke. Idempotent: revoking an absent grant returns
+        // 0. Clearing Subscribe tears down the target's subscription and cancels
+        // its queued/in-flight/retry deliveries. Returns 0 or a negative error.
+        public static long RevokeTopicPermission(ulong topic, ulong targetPid, uint permissionMask)
+        {
+            return (long)Invoke(IpcAclNum, al: 1, arg1: topic, arg2: targetPid, arg3: permissionMask);
         }
 
         private static ulong Rd64(byte* p, int o)
