@@ -46,10 +46,12 @@ against 10 and a program should require **≥ 10** to use IPC.
 - **Explicit ACK**: `RECEIVE` does not acknowledge; the caller must `ACK` the
   Delivery (or `FAIL` it). No auto-ACK, no implicit retries, no background
   worker.
-- **Authorization (minimal secure model)**: Ring 3 cannot create or publish to
+- **Authorization (v10, as implemented)**: Ring 3 cannot create or publish to
   **system** topics (Kernel-only, `EACCES`); a **dynamic** topic is owned by its
   creator and only the owner (or Kernel) may publish/destroy it; `SUBSCRIBE` is
-  idempotent per (pid, topic). A full ACL matrix is **deferred**.
+  idempotent per (pid, topic) and is currently **open** (no ACL). A full ACL matrix
+  is **not part of v10**; the ratified v1 ACL is a **future ABI v11** proposal
+  (AH `0x8B`, reserved, unapproved, unimplemented).
 - **Topic name**: a byte string, length `1..31`, no NUL, case-sensitive.
 - **Limits** (internal, not ABI-guaranteed): MaxTopics 64, MaxSubscriptions 256,
   QueueDepth 8, MaxPayload 64 KiB, MaxIpcMemory 1 MiB, MaxAttempts 3.
@@ -346,6 +348,12 @@ UserLimit`). The caller PID is Kernel-derived, never taken from the frame.
 | 88h | IPC_RECEIVE | RDI=topic, RSI=dest, RDX=cap, RCX=out 24-byte view | 0 ok, `-10` EAGAIN empty, negative error | Non-blocking. Does **not** ACK. View = `{ MessageId u64, Delivery u64, Size int32 }` (little-endian). |
 | 89h | IPC_ACK | RDI=delivery handle | 0 ok, negative error | Explicit; frees the delivery's capacity. |
 | 8Ah | IPC_FAIL | RDI=delivery handle, AL=transient (0/1) | 0 ok, negative error | transient retries the **same** Delivery ID (≤ MaxAttempts); else terminal. |
+
+**No ACL Grant/Revoke syscall exists in v10.** A future **ABI v11** `IPC_ACL`
+(AH `0x8B`, reserved but **not allocated**) is proposed (Phase 3A.6/3A.7): AL=0
+Grant, AL=1 Revoke, RDI=topic handle, RSI=target PID, RDX=permission mask,
+RAX=status. It is **not implemented**; `AbiVersion` remains 10. See the v9→v10
+note above.
 
 ## Graphics + input (40h–59h, XWIN services; kernel `SyscallGfx.cs`)
 
